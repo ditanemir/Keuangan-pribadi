@@ -333,6 +333,25 @@
             </div>
           </div>
 
+          <!-- Pilihan Utang / Piutang Terkait (Muncul otomatis jika memilih Cicilan / Utang atau Pelunasan Piutang) -->
+          <div id="input-debt-link-box" class="hidden p-4 rounded-2xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <label id="input-debt-link-label" class="text-xs font-bold text-amber-800 dark:text-amber-300">
+                Pilih Catatan Utang yang Dibayar
+              </label>
+              <button type="button" id="input-debt-fill-rem-btn" class="hidden text-[11px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline">
+                Isi Sisa Tagihan
+              </button>
+            </div>
+            <select id="input-debt-select"
+              class="w-full px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold bg-white dark:bg-slate-800 border border-amber-200 dark:border-amber-700 focus:outline-none focus:ring-2 focus:ring-emerald-500">
+              <option value="">-- Tidak dihubungkan ke catatan utang/piutang --</option>
+            </select>
+            <p id="input-debt-link-hint" class="text-[11px] text-slate-500 dark:text-slate-400">
+              Nominal transaksi akan otomatis memotong sisa utang/piutang yang dipilih.
+            </p>
+          </div>
+
           <!-- Tanggal & Metode Pembayaran -->
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -1367,6 +1386,51 @@
           renderCategoryGrid();
         };
       });
+
+      updateInputDebtLinkUI();
+    }
+
+    function updateInputDebtLinkUI(preselectedDebtId = '') {
+      const box = document.getElementById('input-debt-link-box');
+      const select = document.getElementById('input-debt-select');
+      const label = document.getElementById('input-debt-link-label');
+      const fillBtn = document.getElementById('input-debt-fill-rem-btn');
+
+      const isDebtExpense = state.inputType === 'expense' && state.selectedCategory === 'Cicilan / Utang';
+      const isDebtIncome = state.inputType === 'income' && state.selectedCategory === 'Pelunasan Piutang';
+
+      if (!isDebtExpense && !isDebtIncome) {
+        box.classList.add('hidden');
+        select.value = '';
+        fillBtn.classList.add('hidden');
+        return;
+      }
+
+      box.classList.remove('hidden');
+      const targetDebtType = isDebtExpense ? 'payable' : 'receivable';
+      label.textContent = isDebtExpense
+        ? 'Pilih Catatan Utang Saya yang Dibayar'
+        : 'Pilih Catatan Piutang yang Dibayar';
+
+      const currentVal = preselectedDebtId || select.value;
+      const availableDebts = state.debts.filter(d => {
+        if (d.type !== targetDebtType) return false;
+        const rem = Math.max(0, (Number(d.amount) || 0) - (Number(d.paidAmount) || 0));
+        return rem > 0 || d.id === currentVal;
+      });
+
+      select.innerHTML = `<option value="">-- ${availableDebts.length ? 'Pilih nama utang / piutang (Opsional)' : 'Belum ada catatan aktif'} --</option>` +
+        availableDebts.map(d => {
+          const rem = Math.max(0, (Number(d.amount) || 0) - (Number(d.paidAmount) || 0));
+          return `<option value="${d.id}">${d.person} — Sisa ${formatRupiah(rem)}${d.note ? ` (${d.note})` : ''}</option>`;
+        }).join('');
+
+      if (currentVal && availableDebts.some(d => d.id === currentVal)) {
+        select.value = currentVal;
+      } else {
+        select.value = '';
+      }
+      fillBtn.classList.toggle('hidden', !select.value);
     }
 
     function setInputType(type) {
@@ -1392,6 +1456,8 @@
       document.getElementById('main-tx-date').value = todayStr;
       document.getElementById('main-tx-title').value = '';
       document.getElementById('main-tx-note').value = '';
+      document.getElementById('input-debt-select').value = '';
+      updateInputDebtLinkUI();
     }
 
     // Aksi Global Edit & Hapus Transaksi
@@ -1402,6 +1468,7 @@
       setInputType(tx.type);
       state.selectedCategory = tx.category;
       renderCategoryGrid();
+      updateInputDebtLinkUI(tx.debtId || '');
 
       document.getElementById('input-form-title').textContent = 'Edit Transaksi';
       document.getElementById('submit-tx-btn').textContent = 'Perbarui Transaksi';
@@ -1416,16 +1483,36 @@
     };
 
     window.deleteTransaction = (id) => {
-      openConfirmModal('Hapus Transaksi?', 'Transaksi ini akan dihapus permanen.', async () => {
+      const tx = state.transactions.find(t => t.id === id);
+      const isLinkedDebt = Boolean(tx && tx.debtId);
+      const confirmMsg = isLinkedDebt
+        ? 'Transaksi ini terhubung dengan pembayaran Utang/Piutang. Jika dihapus, nominal pembayaran pada catatan Utang/Piutang akan otomatis dibatalkan/dikembalikan.'
+        : 'Transaksi ini akan dihapus permanen.';
+
+      openConfirmModal('Hapus Transaksi?', confirmMsg, async () => {
+        const revertAmt = isLinkedDebt ? (Number(tx.debtPayAmount) || Number(tx.amount) || 0) : 0;
+        const linkedDebt = isLinkedDebt ? state.debts.find(d => d.id === tx.debtId) : null;
+
         if (!isCloudReady()) {
           state.transactions = state.transactions.filter(t => t.id !== id);
+          if (linkedDebt) {
+            const revertedPaid = Math.max(0, (Number(linkedDebt.paidAmount) || 0) - revertAmt);
+            state.debts = state.debts.map(d => d.id === linkedDebt.id ? { ...d, paidAmount: revertedPaid, updatedAt: Date.now() } : d);
+          }
           saveLocalFallback();
-          showToast('Transaksi berhasil dihapus');
+          showToast(linkedDebt ? 'Transaksi dihapus & saldo utang/piutang dikembalikan' : 'Transaksi berhasil dihapus');
           return;
         }
         try {
           await deleteDoc(doc(db, 'artifacts', appId, 'users', currentUser.uid, 'transactions', id));
-          showToast('Transaksi berhasil dihapus');
+          if (linkedDebt) {
+            const revertedPaid = Math.max(0, (Number(linkedDebt.paidAmount) || 0) - revertAmt);
+            await updateDoc(doc(db, 'artifacts', appId, 'users', currentUser.uid, 'debts', linkedDebt.id), {
+              paidAmount: revertedPaid,
+              updatedAt: Date.now()
+            });
+          }
+          showToast(linkedDebt ? 'Transaksi dihapus & saldo utang/piutang dikembalikan' : 'Transaksi berhasil dihapus');
         } catch (err) {
           showToast('Gagal menghapus transaksi', 'error');
         }
@@ -1573,6 +1660,34 @@
       document.getElementById('type-income-btn').addEventListener('click', () => setInputType('income'));
       document.getElementById('cancel-edit-tx-btn').addEventListener('click', resetInputForm);
 
+      const inputDebtSelect = document.getElementById('input-debt-select');
+      const inputDebtFillBtn = document.getElementById('input-debt-fill-rem-btn');
+
+      inputDebtSelect.addEventListener('change', () => {
+        const selectedId = inputDebtSelect.value;
+        inputDebtFillBtn.classList.toggle('hidden', !selectedId);
+        if (!selectedId) return;
+        const d = state.debts.find(item => item.id === selectedId);
+        if (!d) return;
+        const titleInput = document.getElementById('main-tx-title');
+        if (!titleInput.value.trim()) {
+          titleInput.value = d.type === 'payable' ? `Bayar Utang ke ${d.person}` : `Terima Cicilan Piutang dari ${d.person}`;
+        }
+        if (parseRupiahInput(mainAmtInput.value) === 0) {
+          const rem = Math.max(0, (Number(d.amount) || 0) - (Number(d.paidAmount) || 0));
+          if (rem > 0) mainAmtInput.value = rem.toLocaleString('id-ID');
+        }
+      });
+
+      inputDebtFillBtn.addEventListener('click', () => {
+        const d = state.debts.find(item => item.id === inputDebtSelect.value);
+        if (!d) return;
+        const existingTx = state.editingTxId ? state.transactions.find(t => t.id === state.editingTxId) : null;
+        const prevLinkedAmt = (existingTx && existingTx.debtId === d.id) ? (Number(existingTx.debtPayAmount) || Number(existingTx.amount) || 0) : 0;
+        const rem = Math.max(0, (Number(d.amount) || 0) - (Number(d.paidAmount) || 0) + prevLinkedAmt);
+        mainAmtInput.value = rem > 0 ? rem.toLocaleString('id-ID') : '';
+      });
+
       const mainAmtInput = document.getElementById('main-tx-amount');
       mainAmtInput.addEventListener('input', () => {
         const val = parseRupiahInput(mainAmtInput.value);
@@ -1600,6 +1715,21 @@
         }
 
         const dateVal = document.getElementById('main-tx-date').value;
+        const selectedDebtId = document.getElementById('input-debt-select').value || '';
+        const selectedDebt = selectedDebtId ? state.debts.find(d => d.id === selectedDebtId) : null;
+        const existingTx = state.editingTxId ? state.transactions.find(t => t.id === state.editingTxId) : null;
+
+        if (selectedDebt) {
+          const prevSameDebtAmt = (existingTx && existingTx.debtId === selectedDebt.id)
+            ? (Number(existingTx.debtPayAmount) || Number(existingTx.amount) || 0)
+            : 0;
+          const maxAllowed = Math.max(0, (Number(selectedDebt.amount) || 0) - (Number(selectedDebt.paidAmount) || 0) + prevSameDebtAmt);
+          if (amount > maxAllowed) {
+            showToast(`Nominal melebihi sisa tagihan ${selectedDebt.person} (${formatRupiah(maxAllowed)})`, 'error');
+            return;
+          }
+        }
+
         const payload = {
           type: state.inputType,
           amount,
@@ -1609,8 +1739,20 @@
           method: document.getElementById('main-tx-method').value,
           title: document.getElementById('main-tx-title').value.trim(),
           note: document.getElementById('main-tx-note').value.trim(),
+          debtId: selectedDebt ? selectedDebt.id : '',
+          debtPayAmount: selectedDebt ? amount : 0,
           updatedAt: Date.now()
         };
+
+        // Hitung penyesuaian paidAmount pada catatan utang/piutang
+        const debtAdjustments = {};
+        if (existingTx && existingTx.debtId) {
+          const oldAmt = Number(existingTx.debtPayAmount) || Number(existingTx.amount) || 0;
+          debtAdjustments[existingTx.debtId] = (debtAdjustments[existingTx.debtId] || 0) - oldAmt;
+        }
+        if (selectedDebt) {
+          debtAdjustments[selectedDebt.id] = (debtAdjustments[selectedDebt.id] || 0) + amount;
+        }
 
         if (!isCloudReady()) {
           if (state.editingTxId) {
@@ -1618,8 +1760,16 @@
             showToast('Transaksi berhasil diperbarui');
           } else {
             state.transactions.push({ id: 'tx_' + Date.now(), ...payload, createdAt: Date.now() });
-            showToast('Transaksi berhasil disimpan');
+            showToast(selectedDebt ? `Transaksi disimpan & memotong tagihan ${selectedDebt.person}` : 'Transaksi berhasil disimpan');
           }
+          Object.entries(debtAdjustments).forEach(([dId, delta]) => {
+            if (!delta) return;
+            state.debts = state.debts.map(d => {
+              if (d.id !== dId) return d;
+              const nextPaid = Math.min(Number(d.amount) || 0, Math.max(0, (Number(d.paidAmount) || 0) + delta));
+              return { ...d, paidAmount: nextPaid, updatedAt: Date.now() };
+            });
+          });
           state.selectedMonth = payload.monthYear;
           resetInputForm();
           document.getElementById('input-success-banner').classList.remove('hidden');
@@ -1635,7 +1785,17 @@
           } else {
             payload.createdAt = Date.now();
             await addDoc(txCol, payload);
-            showToast('Transaksi berhasil disimpan');
+            showToast(selectedDebt ? `Transaksi disimpan & memotong tagihan ${selectedDebt.person}` : 'Transaksi berhasil disimpan');
+          }
+          for (const [dId, delta] of Object.entries(debtAdjustments)) {
+            if (!delta) continue;
+            const targetDebt = state.debts.find(d => d.id === dId);
+            if (!targetDebt) continue;
+            const nextPaid = Math.min(Number(targetDebt.amount) || 0, Math.max(0, (Number(targetDebt.paidAmount) || 0) + delta));
+            await updateDoc(doc(db, 'artifacts', appId, 'users', currentUser.uid, 'debts', dId), {
+              paidAmount: nextPaid,
+              updatedAt: Date.now()
+            });
           }
           state.selectedMonth = payload.monthYear;
           resetInputForm();
@@ -1842,6 +2002,8 @@
               method: 'Tunai',
               title: isPayable ? `Bayar Utang ke ${d.person}` : `Terima Cicilan Piutang dari ${d.person}`,
               note: d.note || '',
+              debtId: d.id,
+              debtPayAmount: payAmt,
               createdAt: Date.now()
             });
           }
@@ -1866,6 +2028,8 @@
               method: 'Tunai',
               title: isPayable ? `Bayar Utang ke ${d.person}` : `Terima Cicilan Piutang dari ${d.person}`,
               note: d.note || '',
+              debtId: d.id,
+              debtPayAmount: payAmt,
               createdAt: Date.now()
             });
           }
